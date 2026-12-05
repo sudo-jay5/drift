@@ -33,6 +33,9 @@ where
     deserializer.deserialize_str(ColorVisitor)
 }
 
+/// Share of a song that must be heard before it is scrobbled (Last.fm's own rule).
+pub const SCROBBLE_AFTER: f64 = 0.5;
+
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default)]
 pub struct Playback {
@@ -43,6 +46,7 @@ pub struct Playback {
     pub restore_session: bool,
     pub seek_step: f64,
     pub volume_step: f64,
+    pub scrobble_after: f64,
 }
 
 impl Default for Playback {
@@ -55,6 +59,7 @@ impl Default for Playback {
             restore_session: true,
             seek_step: 5.0,
             volume_step: 5.0,
+            scrobble_after: SCROBBLE_AFTER,
         }
     }
 }
@@ -70,6 +75,10 @@ impl Playback {
             self.volume_step = 5.0;
         }
         self.volume_step = self.volume_step.min(100.0);
+        if !ok(self.scrobble_after) {
+            self.scrobble_after = SCROBBLE_AFTER;
+        }
+        self.scrobble_after = self.scrobble_after.clamp(0.1, 1.0);
     }
 }
 
@@ -258,10 +267,16 @@ impl Config {
 volume = {volume}
 shuffle = {shuffle}
 repeat = \"{repeat}\"
+# autoplay: keep playing similar songs (YouTube Music radio) when the list runs low.
+# Enter on a search result then plays that song and carries on with its radio.
 autoplay = {autoplay}
 restore_session = {restore}
 seek_step = {seek:?}
 volume_step = {vstep:?}
+# scrobble_after: how much of a song must play before it is scrobbled, from 0.1 to 1.0.
+# 0.5 is Last.fm's own rule (half the song, or 4 minutes); 0.25 counts a song after a quarter.
+# Songs under 30 seconds are never scrobbled.
+scrobble_after = {scrobble:?}
 
 [artist]
 # :artist and ga list the artist's most popular songs first, then more of their songs below
@@ -328,6 +343,7 @@ stream_client = \"{stream_client}\"
             restore = p.restore_session,
             seek = p.seek_step,
             vstep = p.volume_step,
+            scrobble = p.scrobble_after,
             popular = a.popular_first,
             accent = accent,
             client_id = d.client_id,
@@ -510,6 +526,27 @@ mod tests {
         };
         p.sanitize();
         assert_eq!((p.volume, p.seek_step, p.volume_step), (100, 5.0, 100.0));
+    }
+
+    #[test]
+    fn scrobble_after_is_clamped() {
+        for (given, want) in [
+            (0.25, 0.25),
+            (0.0, 0.5),
+            (-1.0, 0.5),
+            (0.01, 0.1),
+            (5.0, 1.0),
+        ] {
+            let mut p = Playback {
+                scrobble_after: given,
+                ..Playback::default()
+            };
+            p.sanitize();
+            assert_eq!(p.scrobble_after, want, "{given}");
+        }
+        let c: Config = toml::from_str("[playback]\nscrobble_after = 0.25").unwrap();
+        assert_eq!(c.playback.scrobble_after, 0.25);
+        assert_eq!(Config::default().playback.scrobble_after, 0.5);
     }
 
     #[test]

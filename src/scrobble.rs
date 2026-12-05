@@ -14,7 +14,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::app::PlayState;
-use crate::config::Config;
+use crate::config::{Config, SCROBBLE_AFTER};
 use crate::model::Track;
 use crate::store::{state_base, write_atomic};
 use crate::{lastfm, listenbrainz};
@@ -128,11 +128,11 @@ impl Scrobble {
 }
 
 /// These are the Last.fm rules, which ListenBrainz users expect too: it checks if song is longer than 30s and
-/// listened to more than half of the song / 4 mins
-fn qualifies(length: Option<f64>, listened: f64) -> bool {
+/// listened to `fraction` of the song (0.5 by default, the config can lower it) / 4 mins
+fn qualifies(length: Option<f64>, listened: f64, fraction: f64) -> bool {
     match length {
         Some(len) if len <= MIN_TRACK_SECS => false,
-        Some(len) => listened >= (len / 2.0).min(MAX_LISTEN_SECS),
+        Some(len) => listened >= (len * fraction).min(MAX_LISTEN_SECS),
         None => listened >= MAX_LISTEN_SECS,
     }
 }
@@ -145,12 +145,25 @@ struct Play {
 }
 
 /// Decides when the current play has been listened to for long enough
-#[derive(Default)]
 struct Tracker {
     current: Option<Play>,
+    fraction: f64,
+}
+
+impl Default for Tracker {
+    fn default() -> Self {
+        Tracker::with_fraction(SCROBBLE_AFTER)
+    }
 }
 
 impl Tracker {
+    fn with_fraction(fraction: f64) -> Self {
+        Tracker {
+            current: None,
+            fraction,
+        }
+    }
+
     fn start(&mut self, scrobble: Scrobble) {
         self.current = Some(Play {
             scrobble,
@@ -187,7 +200,7 @@ impl Tracker {
             let known = duration.is_finite() && duration > 0.0;
             known.then_some(duration)
         });
-        if !qualifies(length, play.listened) {
+        if !qualifies(length, play.listened, self.fraction) {
             return None;
         }
         play.submitted = true;
@@ -467,7 +480,7 @@ impl Scrobbler {
         Some(Scrobbler {
             senders,
             workers,
-            tracker: Tracker::default(),
+            tracker: Tracker::with_fraction(config.playback.scrobble_after),
         })
     }
 
@@ -569,14 +582,37 @@ mod tests {
 
     #[test]
     fn listening_threshold() {
-        assert!(!qualifies(Some(30.0), 30.0), "30s tracks do not count");
-        assert!(!qualifies(Some(20.0), 20.0));
-        assert!(!qualifies(Some(100.0), 49.9));
-        assert!(qualifies(Some(100.0), 50.0));
-        assert!(!qualifies(Some(1200.0), 239.0));
-        assert!(qualifies(Some(1200.0), 240.0));
-        assert!(!qualifies(None, 239.0));
-        assert!(qualifies(None, 240.0));
+        let half = SCROBBLE_AFTER;
+        assert!(
+            !qualifies(Some(30.0), 30.0, half),
+            "30s tracks do not count"
+        );
+        assert!(!qualifies(Some(20.0), 20.0, half));
+        assert!(!qualifies(Some(100.0), 49.9, half));
+        assert!(qualifies(Some(100.0), 50.0, half));
+        assert!(!qualifies(Some(1200.0), 239.0, half));
+        assert!(qualifies(Some(1200.0), 240.0, half));
+        assert!(!qualifies(None, 239.0, half));
+        assert!(qualifies(None, 240.0, half));
+    }
+
+    #[test]
+    fn lower_threshold_from_the_config() {
+        assert!(!qualifies(Some(100.0), 24.9, 0.25));
+        assert!(qualifies(Some(100.0), 25.0, 0.25));
+        assert!(
+            !qualifies(Some(20.0), 20.0, 0.25),
+            "short tracks still do not count"
+        );
+        assert!(
+            qualifies(Some(1200.0), 240.0, 0.25),
+            "the 4 minute cap still applies"
+        );
+
+        let mut tracker = Tracker::with_fraction(0.25);
+        tracker.start(scrobble(Some(100)));
+        assert_eq!(listen(&mut tracker, 0.0, 24.0), 0);
+        assert_eq!(listen(&mut tracker, 24.0, 5.0), 1);
     }
 
     #[test]
@@ -688,8 +724,7 @@ mod tests {
 
     #[test]
     fn queue_survives_a_restart() {
-        let dir =
-            std::env::temp_dir().join(format!("drift-scrobble-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("drift-scrobble-test-{}", std::process::id()));
         let path = dir.join("queue.json");
         let mut queue = Queue::load(Some(path.clone()));
         assert!(queue.is_empty());

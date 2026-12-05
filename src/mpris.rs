@@ -20,6 +20,8 @@ pub enum Cmd {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod imp {
+    use std::path::Path;
+    use std::sync::mpsc::{channel, Receiver, Sender};
     use std::time::Duration;
 
     use souvlaki::{
@@ -29,7 +31,26 @@ mod imp {
 
     use super::Cmd;
     use crate::app::PlayState;
+    use crate::cover;
     use crate::model::Track;
+
+    /* file:// URL for a local cover, with anything odd percent-encoded */
+    pub(super) fn file_url(path: &Path) -> String {
+        let text = path.to_string_lossy().replace('\\', "/");
+        let mut url = String::from(if text.starts_with('/') {
+            "file://"
+        } else {
+            "file:///"
+        });
+        for b in text.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
+                url.push(b as char);
+            } else {
+                url.push_str(&format!("%{b:02X}"));
+            }
+        }
+        url
+    }
 
     pub struct Mpris {
         /* declared first so it is dropped before the window it is bound to */
@@ -39,6 +60,9 @@ mod imp {
         track: Option<String>,
         state: PlayState,
         secs: u64,
+        cover: Option<String>,
+        cover_tx: Sender<(String, String)>,
+        cover_rx: Receiver<(String, String)>,
     }
 
     impl Mpris {
@@ -69,6 +93,7 @@ mod imp {
                     }
                 })
                 .ok()?;
+            let (cover_tx, cover_rx) = channel();
             Some(Mpris {
                 controls,
                 #[cfg(windows)]
@@ -76,20 +101,49 @@ mod imp {
                 track: None,
                 state: PlayState::Stopped,
                 secs: 0,
+                cover: None,
+                cover_tx,
+                cover_rx,
             })
         }
 
         pub fn update(&mut self, track: Option<&Track>, state: PlayState, position: f64) {
             let id = track.map(|t| t.id.as_str());
+            let mut push = false;
             if id != self.track.as_deref() {
                 self.track = id.map(str::to_string);
-                let cover = track.map(|t| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", t.id));
+                self.cover = None;
+                if let Some(id) = id {
+                    let raw = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
+                    if !cfg!(target_os = "linux") {
+                        self.cover = Some(raw);
+                    } else if let Some(path) = cover::cover_file(id).filter(|p| p.exists()) {
+                        self.cover = Some(file_url(&path));
+                    } else {
+                        /* fetch the trimmed square cover off-thread; the widget
+                        gets it as soon as it is saved */
+                        let (id, tx) = (id.to_string(), self.cover_tx.clone());
+                        std::thread::spawn(move || {
+                            let url = cover::fetch_file(&id).map(|p| file_url(&p)).unwrap_or(raw);
+                            let _ = tx.send((id, url));
+                        });
+                    }
+                }
+                push = true;
+            }
+            while let Ok((id, url)) = self.cover_rx.try_recv() {
+                if self.track.as_deref() == Some(id.as_str()) {
+                    self.cover = Some(url);
+                    push = true;
+                }
+            }
+            if push {
                 let meta = match track {
                     Some(t) => MediaMetadata {
                         title: Some(t.title.as_str()),
                         album: t.album.as_deref(),
                         artist: Some(t.artist.as_str()),
-                        cover_url: cover.as_deref(),
+                        cover_url: self.cover.as_deref(),
                         duration: t.duration.map(|d| Duration::from_secs(u64::from(d))),
                     },
                     None => MediaMetadata::default(),
@@ -144,6 +198,14 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn file_urls_are_percent_encoded() {
+            assert_eq!(
+                file_url(Path::new("/home/a b/x.jpg")),
+                "file:///home/a%20b/x.jpg"
+            );
+        }
 
         #[test]
         fn maps_events() {

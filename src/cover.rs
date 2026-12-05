@@ -1,5 +1,6 @@
-use std::io::Read;
-use std::time::Duration;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use image::{imageops::FilterType, DynamicImage, RgbImage};
 use ratatui_image::picker::ProtocolType;
@@ -7,6 +8,11 @@ use ratatui_image::picker::ProtocolType;
 use crate::model::is_valid_id;
 
 const COVER_SIZE: u32 = 1000;
+
+/// Size of the cover saved for media widgets (waybar, noctalia, KDE...).
+const FILE_COVER_SIZE: u32 = 600;
+/// How many saved covers to keep; the oldest go first.
+const KEEP_COVERS: usize = 60;
 
 /// A pixel counts as "black bar" if every channel is at or under this.
 const BAR_MAX: u8 = 24;
@@ -127,9 +133,112 @@ pub fn fetch(id: &str) -> Option<RgbImage> {
     Some(square_cover(reader.decode().ok()?))
 }
 
+fn cover_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("drift")
+        .join("covers")
+}
+
+/// Where the cleaned-up cover for `id` is (or will be) saved.
+pub fn cover_file(id: &str) -> Option<PathBuf> {
+    is_valid_id(id).then(|| cover_dir().join(format!("{id}.jpg")))
+}
+
+fn prune(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    if files.len() <= KEEP_COVERS {
+        return;
+    }
+    files.sort();
+    for (_, path) in &files[..files.len() - KEEP_COVERS] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn save_jpeg(image: &RgbImage, path: &Path) -> Option<()> {
+    let dir = path.parent()?;
+    std::fs::create_dir_all(dir).ok()?;
+    let tmp = path.with_extension("tmp");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).ok()?);
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+        .encode_image(image)
+        .ok()?;
+    out.flush().ok()?;
+    drop(out);
+    std::fs::rename(&tmp, path).ok()
+}
+
+/// The same trimmed, square cover as `fetch`, saved as a JPEG so the media
+/// player widget gets clean art instead of YouTube's black-barred thumbnail.
+pub fn fetch_file(id: &str) -> Option<PathBuf> {
+    let path = cover_file(id)?;
+    if path.exists() {
+        return Some(path);
+    }
+    let image = fetch(id)?;
+    let small = image::imageops::resize(
+        &image,
+        FILE_COVER_SIZE,
+        FILE_COVER_SIZE,
+        FilterType::Lanczos3,
+    );
+    save_jpeg(&small, &path)?;
+    let dir = path.parent()?;
+    prune(dir);
+    Some(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_cover_is_square_art_without_bars_or_side_fill() {
+        // 4:3 thumbnail: black bars above and below, olive fill beside the art
+        let mut img = RgbImage::from_pixel(480, 360, image::Rgb([0, 0, 0]));
+        for y in 45..315 {
+            for x in 0..480 {
+                let art = (105..375).contains(&x);
+                let c = if art { [20, 40, 200] } else { [110, 100, 20] };
+                img.put_pixel(x, y, image::Rgb(c));
+            }
+        }
+        let square = square_cover(DynamicImage::ImageRgb8(img));
+        assert_eq!(square.dimensions(), (COVER_SIZE, COVER_SIZE));
+        let small = image::imageops::resize(
+            &square,
+            FILE_COVER_SIZE,
+            FILE_COVER_SIZE,
+            FilterType::Lanczos3,
+        );
+
+        let path = std::env::temp_dir()
+            .join(format!("drift-cover-test-{}", std::process::id()))
+            .join("x.jpg");
+        save_jpeg(&small, &path).unwrap();
+        let back = image::open(&path).unwrap().to_rgb8();
+        assert_eq!(back.dimensions(), (FILE_COVER_SIZE, FILE_COVER_SIZE));
+        for (x, y) in [(3, 3), (596, 3), (3, 596), (596, 596), (300, 300)] {
+            let [r, g, b] = back.get_pixel(x, y).0;
+            assert!(b > 150 && r < 70 && g < 90, "({x},{y}) is {r},{g},{b}");
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn cover_files_only_for_real_ids() {
+        assert!(cover_file("dQw4w9WgXcQ")
+            .unwrap()
+            .ends_with("covers/dQw4w9WgXcQ.jpg"));
+        assert!(cover_file("../../etc/passwd").is_none());
+    }
 
     #[test]
     fn requires_a_real_image_protocol() {

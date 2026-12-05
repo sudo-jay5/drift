@@ -1,6 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,15 @@ use crate::scrobble::Scrobbler;
 use crate::session::Session;
 use crate::store::{Store, LIKED_SONGS};
 use crate::ytmusic::{self, Kind, Page};
+
+/* autoplay: top the list up with similar songs when this few are left to play */
+const AUTOPLAY_LOW_WATER: usize = 6;
+/* ...and add at most this many per refill */
+const AUTOPLAY_BATCH: usize = 10;
+/* when streaming, resolve this many upcoming songs ahead of time */
+const PREFETCH_AHEAD: usize = 3;
+/* bumped on every prefetch so a stale one stops after the song it is on */
+static PREFETCH_GEN: AtomicU64 = AtomicU64::new(0);
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
 
@@ -38,6 +48,10 @@ pub enum AppEvent {
     More {
         generation: u64,
         result: Result<Page, String>,
+    },
+    Similar {
+        seed: String,
+        result: Result<Vec<Track>, String>,
     },
     Lyrics {
         id: String,
@@ -351,6 +365,9 @@ pub struct App {
     seek_step: f64,
     volume_step: f64,
     autoplay: bool,
+    autoplay_busy: bool,
+    autoplay_waiting: bool,
+    autoplay_seeds: HashSet<String>,
     popular_first: bool,
     resume: Option<(String, f64)>,
     saved: String,
@@ -475,6 +492,9 @@ impl App {
             seek_step: p.seek_step,
             volume_step: p.volume_step,
             autoplay: p.autoplay,
+            autoplay_busy: false,
+            autoplay_waiting: false,
+            autoplay_seeds: HashSet::new(),
             popular_first: cfg.artist.popular_first,
             resume: None,
             saved: String::new(),
@@ -1990,6 +2010,7 @@ impl App {
                     Err(e) => self.error(e),
                 }
             }
+            AppEvent::Similar { seed, result } => self.on_similar(seed, result),
             AppEvent::More { generation, result } => {
                 if generation != self.results_gen {
                     return;
@@ -2346,21 +2367,53 @@ impl App {
     }
 
     fn prefetch_next(&mut self) {
-        if self.shuffle || self.on_radio || self.fetching.is_some() {
+        if self.shuffle {
             return;
         }
-        let Some(next) = self.current.and_then(|c| self.queue.get(c + 1)) else {
+        /* the songs that will play next, in order */
+        let upcoming: Vec<(String, Option<u32>)> = if self.on_radio {
+            let Some(c) = self.result_cursor else { return };
+            self.radio
+                .iter()
+                .skip(c + 1)
+                .take(PREFETCH_AHEAD)
+                .map(|t| (t.id.clone(), t.duration))
+                .collect()
+        } else {
+            let Some(c) = self.current else { return };
+            self.queue
+                .iter()
+                .skip(c + 1)
+                .take(PREFETCH_AHEAD)
+                .map(|t| (t.id.clone(), t.duration))
+                .collect()
+        };
+        let Some((first, first_duration)) = upcoming.first().cloned() else {
             return;
         };
-        let id = next.id.clone();
-        if !self.audio.should_download(next.duration) {
-            let audio = self.audio.clone();
-            std::thread::spawn(move || player::warm_stream(&id, &audio));
+        if self.audio.should_download(first_duration) {
+            /* download mode keeps fetching one song ahead */
+            if self.fetching.is_none() && player::cached_audio(&first).is_none() {
+                self.fetch_audio(&first);
+            }
             return;
         }
-        if player::cached_audio(&id).is_none() {
-            self.fetch_audio(&id);
-        }
+        let ids: Vec<String> = upcoming
+            .into_iter()
+            .filter(|(_, d)| !self.audio.should_download(*d))
+            .map(|(id, _)| id)
+            .collect();
+        let audio = self.audio.clone();
+        let generation = PREFETCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        /* one song at a time, so a weak CPU never runs several yt-dlp at once */
+        std::thread::spawn(move || {
+            for id in ids {
+                if PREFETCH_GEN.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                player::warm_stream(&id, &audio);
+            }
+        });
     }
 
     fn play_index(&mut self, i: usize) {
@@ -2384,7 +2437,9 @@ impl App {
         };
         self.duration = track.duration.map_or(0.0, f64::from);
         self.info(format!("♪ {}", track.label()));
+        self.autoplay_waiting = false;
         self.load_track(&track.id, track.duration);
+        self.extend_similar_if_low();
     }
 
     fn play_default(&mut self) {
@@ -2399,7 +2454,7 @@ impl App {
             match self.view {
                 View::Results if !self.results.is_empty() => {
                     let i = self.selected().min(self.results.len() - 1);
-                    self.play_result(i);
+                    self.play_selected_result(i);
                 }
                 View::Playlists if !self.store.playlists.is_empty() => {
                     let i = self.selected();
@@ -2430,7 +2485,7 @@ impl App {
         match view {
             View::Results => {
                 if i < self.results.len() {
-                    self.play_result(i);
+                    self.play_selected_result(i);
                 }
             }
             View::Queue => {
@@ -2460,6 +2515,7 @@ impl App {
     fn play_history_track(&mut self, track: Track, most_played: bool) {
         self.radio = self.history_tracks(most_played);
         self.radio_played.clear();
+        self.autoplay_seeds.clear();
         let index = self
             .radio
             .iter()
@@ -2474,7 +2530,115 @@ impl App {
         }
         self.radio = self.results.clone();
         self.radio_played.clear();
+        self.autoplay_seeds.clear();
         self.play_radio(i);
+    }
+
+    /* Enter on a search result. With autoplay on, a single picked song starts a
+    similar-songs radio (like YouTube Music) instead of walking the result list.
+    The song and its radio go on the queue, so they show in the Queue view.
+    Albums, playlists and "similar" pages still play straight through. */
+    fn play_selected_result(&mut self, i: usize) {
+        if self.autoplay && self.results_title.starts_with("Search: ") && i < self.results.len() {
+            /* what is queued now counts as done, like when leaving the queue for a list */
+            self.played = (0..self.queue.len()).collect();
+            self.queue.push(self.results[i].clone());
+            self.autoplay_seeds.clear();
+            self.resume_radio = false;
+            self.play_index(self.queue.len() - 1);
+        } else {
+            self.play_result(i);
+        }
+    }
+
+    /* Autoplay: when the list being played is running low, fetch YouTube Music's
+    radio for the current song and append the fresh songs. */
+    fn extend_similar_if_low(&mut self) {
+        if !self.autoplay || self.autoplay_busy || self.repeat != RepeatMode::Off {
+            return;
+        }
+        let (list, pos, played) = if self.on_radio {
+            (&self.radio, self.result_cursor, self.radio_played.len())
+        } else {
+            (&self.queue, self.current, self.played.len())
+        };
+        let Some(pos) = pos else { return };
+        let remaining = if self.shuffle {
+            list.len().saturating_sub(played)
+        } else {
+            list.len().saturating_sub(pos + 1)
+        };
+        if remaining > AUTOPLAY_LOW_WATER {
+            return;
+        }
+        let Some(seed) = list.get(pos).map(|t| t.id.clone()) else {
+            return;
+        };
+        if !self.autoplay_seeds.insert(seed.clone()) {
+            return;
+        }
+        self.autoplay_busy = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = ytmusic::radio(&seed);
+            let _ = tx.send(AppEvent::Similar { seed, result });
+        });
+    }
+
+    fn on_similar(&mut self, seed: String, result: Result<Vec<Track>, String>) {
+        self.autoplay_busy = false;
+        let waiting = std::mem::take(&mut self.autoplay_waiting);
+        let added = match result {
+            Ok(tracks) => self.append_similar(&seed, tracks),
+            Err(e) => {
+                /* let the next track change try again */
+                self.autoplay_seeds.remove(&seed);
+                if waiting {
+                    self.error(format!("Similar songs: {e}"));
+                }
+                0
+            }
+        };
+        if waiting {
+            if added > 0 {
+                self.advance(true);
+            } else {
+                self.stop_playback();
+                self.info("Finished playing");
+            }
+        }
+    }
+
+    fn append_similar(&mut self, seed: &str, tracks: Vec<Track>) -> usize {
+        let list = if self.on_radio {
+            &self.radio
+        } else {
+            &self.queue
+        };
+        /* the list changed while we were fetching: drop the stale answer */
+        if !list.iter().any(|t| t.id == seed) {
+            return 0;
+        }
+        let mut ids: HashSet<String> = HashSet::new();
+        let mut keys: HashSet<String> = HashSet::new();
+        for t in self.queue.iter().chain(self.radio.iter()) {
+            ids.insert(t.id.clone());
+            keys.insert(similar_key(t));
+        }
+        let fresh: Vec<Track> = tracks
+            .into_iter()
+            .filter(|t| {
+                !is_junk_title(&t.title) && ids.insert(t.id.clone()) && keys.insert(similar_key(t))
+            })
+            .take(AUTOPLAY_BATCH)
+            .collect();
+        let n = fresh.len();
+        if self.on_radio {
+            self.radio.extend(fresh);
+        } else {
+            self.queue.extend(fresh);
+        }
+        n
     }
 
     fn play_radio(&mut self, i: usize) {
@@ -2496,7 +2660,9 @@ impl App {
         self.position = 0.0;
         self.duration = track.duration.map_or(0.0, f64::from);
         self.info(format!("♪ {}", track.label()));
+        self.autoplay_waiting = false;
         self.load_track(&track.id, track.duration);
+        self.extend_similar_if_low();
     }
 
     fn set_pause(&mut self, pause: bool) {
@@ -2681,9 +2847,22 @@ impl App {
     fn advance_radio(&mut self, auto: bool) {
         let cursor = self
             .result_cursor
-            .filter(|_| self.on_radio || self.resume_radio || self.autoplay);
+            .filter(|_| self.on_radio || self.resume_radio);
         match cursor.and_then(|c| self.next_in_radio(c)) {
             Some(i) => self.play_radio(i),
+            None if self.autoplay && self.repeat == RepeatMode::Off => {
+                /* out of songs: wait for the similar-songs fetch if one is running */
+                self.extend_similar_if_low();
+                if self.autoplay_busy {
+                    self.autoplay_waiting = true;
+                    self.info("Finding similar songs…");
+                } else if auto {
+                    self.stop_playback();
+                    self.info("Finished playing");
+                } else {
+                    self.info("End of the list");
+                }
+            }
             None if auto => {
                 self.stop_playback();
                 self.info("Finished playing");
@@ -3252,6 +3431,26 @@ impl App {
     }
 }
 
+/* "title|artist", lowercased: catches the same song re-uploaded under another id */
+fn similar_key(t: &Track) -> String {
+    format!("{}|{}", t.title.to_lowercase(), t.artist.to_lowercase())
+}
+
+/* long mixes and compilations make poor radio filler */
+fn is_junk_title(title: &str) -> bool {
+    let t = title.to_lowercase();
+    [
+        "mashup",
+        "jukebox",
+        "megamix",
+        "nonstop",
+        "all songs",
+        "compilation",
+    ]
+    .iter()
+    .any(|w| t.contains(w))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3427,6 +3626,48 @@ mod tests {
         press(app, KeyCode::Esc);
         assert!(app.mode == Mode::Normal);
         assert!(app.artist_opts.is_empty());
+    }
+
+    fn check_autoplay(app: &mut App) {
+        assert!(is_junk_title("Best Songs Megamix 2026"));
+        assert!(!is_junk_title("Call of Silence"));
+
+        let saved = (
+            app.autoplay,
+            app.repeat,
+            app.on_radio,
+            app.radio.clone(),
+            app.result_cursor,
+        );
+        app.autoplay = true;
+        app.repeat = RepeatMode::Off;
+        app.on_radio = true;
+        app.radio = vec![track("seedseedseed", "Seed")];
+        app.result_cursor = Some(0);
+
+        let fresh = vec![
+            track("seedseedseed", "Seed"), /* already in the list */
+            track("reuploaded11", "Seed"), /* same song, other id */
+            track("junkjunkjunk", "Hits Jukebox"),
+            track("goodgoodgood", "Good"),
+            track("alsoalsoalso", "Also good"),
+        ];
+        assert_eq!(app.append_similar("seedseedseed", fresh), 2);
+        let ids: Vec<&str> = app.radio.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["seedseedseed", "goodgoodgood", "alsoalsoalso"]);
+
+        /* an answer for a song that has left the list is dropped */
+        let late = vec![track("latelatelate", "Late")];
+        assert_eq!(app.append_similar("gonegonegone", late), 0);
+        assert_eq!(app.radio.len(), 3);
+
+        (
+            app.autoplay,
+            app.repeat,
+            app.on_radio,
+            app.radio,
+            app.result_cursor,
+        ) = saved;
     }
 
     fn check_paging(app: &mut App) {
@@ -3811,6 +4052,7 @@ mod tests {
         check_artist_popup(&mut app);
         check_paging(&mut app);
         check_custom_keys(&mut app);
+        check_autoplay(&mut app);
 
         app.run_command("remove");
         assert_eq!(app.queue.len(), 1);
