@@ -1,3 +1,38 @@
+# Drift (fork with autoplay radio)
+
+This is a fork of [socatlolmeow/drift](https://github.com/socatlolmeow/drift), based on upstream commit `005e3dd`. All credit for Drift goes to its author. The changes below are on the `autoplay-radio` branch. I wrote them with help from Claude (an AI assistant) and tested them on Artix Linux with the Mango compositor. I haven't tested them on macOS or Windows.
+
+## What's different
+
+- **Autoplay of similar songs.** With `autoplay = true`, pressing Enter on a search result plays that song and carries on with YouTube Music's radio for it. When 6 or fewer songs are left, Drift fetches more (up to 10 at a time), skipping duplicates and mashups or compilations. The songs go on the queue, so they show in the Queue view. This changes what `autoplay` meant upstream, where it continued through the old search results.
+- **Prefetch 3 songs ahead.** Drift resolves the next 3 stream URLs in the background, one at a time, so skipping through the queue is faster. It's still off under shuffle.
+- **Clean cover art in media widgets (Linux).** The cover shown to MPRIS widgets (waybar, Noctalia, KDE and others) is cropped to a square, without YouTube's black thumbnail bars. It's saved in `~/.cache/drift/covers/`.
+- **`scrobble_after` setting.** A new `[playback]` option sets how much of a song must play before it's scrobbled to Last.fm or ListenBrainz, from `0.1` to `1.0`. The default is `0.5` (Last.fm's own rule). For example, `scrobble_after = 0.25` counts a song after a quarter of it. Songs under 30 seconds never count.
+
+## Install
+
+You need Rust 1.88 or newer, plus `mpv` and `yt-dlp`.
+
+```sh
+cargo install --git https://github.com/sudo-jay5/drift --branch autoplay-radio
+```
+
+Then, in `~/.config/drift/config.toml`:
+
+```toml
+[playback]
+autoplay = true
+scrobble_after = 0.5
+```
+
+Restart Drift after editing the config.
+
+## Notes
+
+- Autoplay uses the same unofficial YouTube Music calls as the rest of Drift, so it can break if YouTube changes them.
+- This fork isn't affiliated with upstream. For the original project, see the link at the top.
+
+---
 <div align="center">
 
 # Drift
